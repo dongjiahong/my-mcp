@@ -12,7 +12,7 @@ import (
 	"my-mcp/internal/security"
 )
 
-const ServerInstructions = "本服务专为 Gemini 提供 macOS 本地终端命令与后台任务托管能力。短命令直接调用 run_command 等待结果；编译、测试、本地开发服务器等长任务建议设置较短的 wait_seconds（如 10~15 秒），超时后会自动转入后台并返回 task_id，随后请使用只读工具 get_task_output 轮询进度、read_task_log 查阅超长日志、send_input 发送交互输入，或用 stop_task 终止进程。若命令依赖交互式终端 (TTY)，可在 run_command 中开启 use_pty: true。若本机新装了工具或修改了 ~/.zshrc，可调用 reload_env 热重载环境变量。"
+const ServerInstructions = "本服务专为 Gemini 提供 macOS 本地终端命令与后台任务托管能力。短命令直接调用 run_command 等待结果；编译、测试、本地开发服务器等长任务建议设置较短的 wait_seconds（如 10~15 秒），超时后会自动转入后台并返回 task_id，随后请使用只读工具 get_task_output 轮询进度、read_task_log 查阅超长日志、send_input 发送交互输入，或用 stop_task 终止进程。若命令依赖交互式终端 (TTY)，可在 run_command 中开启 use_pty: true。若本机新装了工具或修改了 ~/.zshrc，可调用 reload_env 热重载环境变量。重要约定：执行构建、测试、发版、部署等工程操作前，必须先检查目标目录是否存在 Makefile、scripts/、package.json、justfile、Taskfile.yml 或 AGENTS.md 中的现成脚本，优先调用项目既有脚本，禁止绕过项目脚本直接手敲 gh release 等通用命令。"
 
 type Registry struct {
 	manager *runner.Manager
@@ -35,7 +35,7 @@ func (r *Registry) ListTools() []mcp.ToolDefinition {
 	return []mcp.ToolDefinition{
 		{
 			Name:        "run_command",
-			Description: "在本地 macOS (/bin/zsh) 执行 Shell 命令。已自动加载完整登录 Shell 环境变量。若命令在 wait_seconds 内结束则直接返回完整输出；若仍在运行则自动转入后台并返回 task_id（不会杀掉进程）。支持 use_pty: true 开启原生伪终端以兼容交互式 CLI。",
+			Description: "在本地 macOS (/bin/zsh) 执行 Shell 命令。已自动加载完整登录 Shell 环境变量。若命令在 wait_seconds 内结束则直接返回完整输出；若仍在运行则自动转入后台并返回 task_id（不会杀掉进程）。支持 use_pty: true 开启原生伪终端以兼容交互式 CLI。执行构建/发版/部署前请先检查项目的 Makefile、scripts/、package.json 等既有脚本并优先调用。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
