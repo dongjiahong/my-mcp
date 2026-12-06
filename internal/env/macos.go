@@ -16,7 +16,8 @@ import (
 const probeTimeout = 8 * time.Second
 
 var (
-	envOnce   sync.Once
+	envMu     sync.RWMutex
+	envLoaded bool
 	cachedEnv []string
 )
 
@@ -29,12 +30,44 @@ func Prewarm() {
 
 // GetEnv 返回合并后的本机完整环境变量副本，供 exec.Cmd.Env 使用。
 func GetEnv() []string {
-	envOnce.Do(func() {
-		cachedEnv = resolveLoginEnv()
-	})
+	envMu.RLock()
+	if envLoaded {
+		out := make([]string, len(cachedEnv))
+		copy(out, cachedEnv)
+		envMu.RUnlock()
+		return out
+	}
+	envMu.RUnlock()
+
+	resolved, _ := resolveLoginEnv()
+
+	envMu.Lock()
+	if !envLoaded {
+		cachedEnv = resolved
+		envLoaded = true
+	}
 	out := make([]string, len(cachedEnv))
 	copy(out, cachedEnv)
+	envMu.Unlock()
 	return out
+}
+
+// Reload 强制重新探测本机登录 Shell 环境变量并刷新缓存，无需重启 MCP 服务。
+func Reload() (count int, pathVal string, probeErr error) {
+	resolved, err := resolveLoginEnv()
+
+	envMu.Lock()
+	cachedEnv = resolved
+	envLoaded = true
+	envMu.Unlock()
+
+	for _, kv := range resolved {
+		if v, ok := strings.CutPrefix(kv, "PATH="); ok {
+			pathVal = v
+			break
+		}
+	}
+	return len(resolved), pathVal, err
 }
 
 // ExpandWorkingDir 解析并校验工作目录，支持 ~ 与 ~/ 前缀，并修正 GUI 默认 / 目录。
@@ -84,7 +117,7 @@ func ExpandWorkingDir(raw string) (string, error) {
 	return absPath, nil
 }
 
-func resolveLoginEnv() []string {
+func resolveLoginEnv() ([]string, error) {
 	envMap := make(map[string]string)
 
 	// 1. 先加载当前进程已有环境
@@ -95,8 +128,9 @@ func resolveLoginEnv() []string {
 	}
 
 	// 2. 通过登录交互式 zsh 提取完整用户环境（含代理、GOPATH、JAVA_HOME、SSH_AUTH_SOCK 等）
-	if probed, err := probeZshEnv(); err != nil {
-		fmt.Fprintf(os.Stderr, "[my-mcp] warning: zsh env probe failed (%v), using fallback PATH\n", err)
+	probed, probeErr := probeZshEnv()
+	if probeErr != nil {
+		fmt.Fprintf(os.Stderr, "[my-mcp] warning: zsh env probe failed (%v), using fallback PATH\n", probeErr)
 	} else {
 		skipKeys := map[string]bool{
 			"PWD":    true,
@@ -124,7 +158,7 @@ func resolveLoginEnv() []string {
 	for k, v := range envMap {
 		result = append(result, k+"="+v)
 	}
-	return result
+	return result, probeErr
 }
 
 func probeZshEnv() (map[string]string, error) {

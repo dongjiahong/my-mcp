@@ -51,9 +51,10 @@ make clean
 
 | 工具名 | 只读 | 说明 |
 | :--- | :---: | :--- |
-| `run_command` | 否 | 执行命令，支持 `wait_seconds` 智能转后台与 `max_runtime_seconds` |
-| `get_task_output` | 是 | 查询任务状态、退出码与头尾输出快照（可选短等待） |
+| `run_command` | 否 | 执行命令，支持 `wait_seconds` 智能转后台、`max_runtime_seconds` 与 `use_pty` 原生伪终端 |
+| `get_task_output` | 是 | 查询任务状态、退出码与头尾输出快照（可选短等待并推送进度通知） |
 | `list_tasks` | 是 | 列出当前托管的所有运行中与近期已结束任务 |
 | `read_task_log` | 是 | 按行号分页查阅完整日志（支持 `stdout` / `stderr`） |
-| `send_input` | 否 | 向运行中任务的 `stdin` 发送交互输入 |
+| `send_input` | 否 | 向运行中任务的 `stdin` / PTY 发送交互输入 |
 | `stop_task` | 否 | 优雅终止任务所属的整个进程组 |
+| `reload_env` | 是 | 热重载本机 macOS 登录 Shell 环境变量，无需重启 MCP |

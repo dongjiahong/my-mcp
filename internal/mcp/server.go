@@ -200,11 +200,38 @@ func (s *Server) dispatch(ctx context.Context, method string, params json.RawMes
 		var p struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
+			Meta      struct {
+				ProgressToken json.RawMessage `json:"progressToken,omitempty"`
+			} `json:"_meta,omitempty"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil || p.Name == "" {
 			return nil, &RPCError{Code: -32602, Message: "Invalid tools/call params: missing `name`"}
 		}
-		res, rpcErr := s.tools.CallTool(ctx, p.Name, p.Arguments)
+
+		callCtx := ctx
+		token := bytes.TrimSpace(p.Meta.ProgressToken)
+		if len(token) > 0 && !bytes.Equal(token, []byte("null")) {
+			tokenCopy := append(json.RawMessage(nil), token...)
+			callCtx = WithProgress(ctx, func(progress float64, total *float64, message string) {
+				payload := map[string]any{
+					"progressToken": tokenCopy,
+					"progress":      progress,
+				}
+				if total != nil {
+					payload["total"] = *total
+				}
+				if message != "" {
+					payload["message"] = message
+				}
+				_ = s.writeRaw(Notification{
+					JSONRPC: "2.0",
+					Method:  "notifications/progress",
+					Params:  payload,
+				})
+			})
+		}
+
+		res, rpcErr := s.tools.CallTool(callCtx, p.Name, p.Arguments)
 		if rpcErr != nil {
 			return nil, rpcErr
 		}

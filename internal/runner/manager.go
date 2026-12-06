@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"my-mcp/internal/env"
+	"my-mcp/internal/mcp"
 )
 
 const (
@@ -39,13 +40,15 @@ type StartOptions struct {
 	Command           string
 	WorkingDir        string
 	WaitSeconds       int
-	MaxRuntimeSeconds int // 0 表示不设上限（最高仍受进程生命周期约束）
+	MaxRuntimeSeconds int  // 0 表示不设上限（最高仍受进程生命周期约束）
+	UsePTY            bool // 是否使用 macOS 原生伪终端 (PTY) 运行交互式 CLI
 }
 
 type TaskSnapshot struct {
 	ID              string
 	Command         string
 	WorkingDir      string
+	UsePTY          bool
 	Status          TaskStatus
 	ExitCode        *int
 	StartedAt       time.Time
@@ -66,6 +69,7 @@ type TaskSummary struct {
 	ID         string
 	Command    string
 	WorkingDir string
+	UsePTY     bool
 	Status     TaskStatus
 	ExitCode   *int
 	DurationMs int64
@@ -76,6 +80,7 @@ type taskEntry struct {
 	id         string
 	command    string
 	workingDir string
+	usePTY     bool
 	startedAt  time.Time
 	cmd        *exec.Cmd
 	pgid       int
@@ -128,6 +133,27 @@ func cleanupOldSpillLogs(dir string, maxAge time.Duration) {
 	}
 }
 
+func buildCommandEnv(usePTY bool) []string {
+	base := env.GetEnv()
+	if !usePTY {
+		return base
+	}
+	out := make([]string, 0, len(base)+1)
+	replaced := false
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "TERM=") {
+			out = append(out, "TERM=xterm-256color")
+			replaced = true
+		} else {
+			out = append(out, kv)
+		}
+	}
+	if !replaced {
+		out = append(out, "TERM=xterm-256color")
+	}
+	return out
+}
+
 // StartTask 启动命令；在 WaitSeconds 内结束则同步返回，否则自动转入后台托管。
 func (m *Manager) StartTask(ctx context.Context, opts StartOptions) (*TaskSnapshot, error) {
 	waitSecs := opts.WaitSeconds
@@ -148,38 +174,77 @@ func (m *Manager) StartTask(ctx context.Context, opts StartOptions) (*TaskSnapsh
 
 	cmd := exec.Command("/bin/zsh", "-c", opts.Command)
 	cmd.Dir = opts.WorkingDir
-	cmd.Env = env.GetEnv()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, fmt.Errorf("创建 stdin 管道失败: %w", err)
-	}
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		return nil, fmt.Errorf("创建 stdout 管道失败: %w", err)
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		return nil, fmt.Errorf("创建 stderr 管道失败: %w", err)
-	}
+	cmd.Env = buildCommandEnv(opts.UsePTY)
 
 	stdoutBuf := NewHeadTailBuffer(DefaultHeadLimit, DefaultTailLimit, m.spillDir, taskID+"_stdout.log")
 	stderrBuf := NewHeadTailBuffer(DefaultHeadLimit, DefaultTailLimit, m.spillDir, taskID+"_stderr.log")
 
-	if err := cmd.Start(); err != nil {
-		_ = stdinPipe.Close()
-		stdoutBuf.Close()
-		stderrBuf.Close()
-		return nil, fmt.Errorf("启动 /bin/zsh 失败: %w", err)
+	var (
+		stdinPipe io.WriteCloser
+		ioWg      sync.WaitGroup
+		ptyMaster *os.File
+	)
+
+	if opts.UsePTY {
+		master, err := startCommandWithPTY(cmd)
+		if err != nil {
+			stdoutBuf.Close()
+			stderrBuf.Close()
+			return nil, fmt.Errorf("以 PTY 模式启动 /bin/zsh 失败: %w", err)
+		}
+		ptyMaster = master
+		stdinPipe = master
+		ioWg.Add(1)
+		go func() {
+			defer ioWg.Done()
+			// macOS 子进程关闭 slave 时读取 master 会返回 EIO，属于正常结束
+			_, _ = io.Copy(stdoutBuf, master)
+		}()
+	} else {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		var err error
+		stdinPipe, err = cmd.StdinPipe()
+		if err != nil {
+			stdoutBuf.Close()
+			stderrBuf.Close()
+			return nil, fmt.Errorf("创建 stdin 管道失败: %w", err)
+		}
+		stdoutPipe, err := cmd.StdoutPipe()
+		if err != nil {
+			_ = stdinPipe.Close()
+			stdoutBuf.Close()
+			stderrBuf.Close()
+			return nil, fmt.Errorf("创建 stdout 管道失败: %w", err)
+		}
+		stderrPipe, err := cmd.StderrPipe()
+		if err != nil {
+			_ = stdinPipe.Close()
+			stdoutBuf.Close()
+			stderrBuf.Close()
+			return nil, fmt.Errorf("创建 stderr 管道失败: %w", err)
+		}
+		if err := cmd.Start(); err != nil {
+			_ = stdinPipe.Close()
+			stdoutBuf.Close()
+			stderrBuf.Close()
+			return nil, fmt.Errorf("启动 /bin/zsh 失败: %w", err)
+		}
+		ioWg.Add(2)
+		go func() {
+			defer ioWg.Done()
+			_, _ = io.Copy(stdoutBuf, stdoutPipe)
+		}()
+		go func() {
+			defer ioWg.Done()
+			_, _ = io.Copy(stderrBuf, stderrPipe)
+		}()
 	}
 
 	entry := &taskEntry{
 		id:         taskID,
 		command:    opts.Command,
 		workingDir: opts.WorkingDir,
+		usePTY:     opts.UsePTY,
 		startedAt:  time.Now(),
 		cmd:        cmd,
 		pgid:       cmd.Process.Pid,
@@ -195,17 +260,6 @@ func (m *Manager) StartTask(ctx context.Context, opts StartOptions) (*TaskSnapsh
 	m.evictOldFinishedLocked()
 	m.mu.Unlock()
 
-	var ioWg sync.WaitGroup
-	ioWg.Add(2)
-	go func() {
-		defer ioWg.Done()
-		_, _ = io.Copy(stdoutBuf, stdoutPipe)
-	}()
-	go func() {
-		defer ioWg.Done()
-		_, _ = io.Copy(stderrBuf, stderrPipe)
-	}()
-
 	// 监控子进程退出与最大运行时长
 	go func() {
 		var timeoutTimer *time.Timer
@@ -217,6 +271,23 @@ func (m *Manager) StartTask(ctx context.Context, opts StartOptions) (*TaskSnapsh
 
 		waitErrCh := make(chan error, 1)
 		go func() {
+			if opts.UsePTY {
+				err := cmd.Wait()
+				// 子进程结束后再等待 PTY 读取协程排空，随后关闭 master
+				doneRead := make(chan struct{})
+				go func() {
+					ioWg.Wait()
+					close(doneRead)
+				}()
+				select {
+				case <-doneRead:
+				case <-time.After(300 * time.Millisecond):
+					_ = ptyMaster.Close()
+					<-doneRead
+				}
+				waitErrCh <- err
+				return
+			}
 			ioWg.Wait()
 			waitErrCh <- cmd.Wait()
 		}()
@@ -268,19 +339,8 @@ func (m *Manager) StartTask(ctx context.Context, opts StartOptions) (*TaskSnapsh
 		return entry.snapshot(), nil
 	}
 
-	waitTimer := time.NewTimer(time.Duration(waitSecs) * time.Second)
-	defer waitTimer.Stop()
-
-	select {
-	case <-entry.doneCh:
-		return entry.snapshot(), nil
-	case <-ctx.Done():
-		entry.markStoppedAndKill()
-		<-entry.doneCh
-		return entry.snapshot(), nil
-	case <-waitTimer.C:
-		return entry.snapshot(), nil
-	}
+	waitWithProgress(ctx, entry, waitSecs, true)
+	return entry.snapshot(), nil
 }
 
 // GetTaskOutput 获取任务当前快照，可选等待最多 30 秒以等待任务结束。
@@ -294,15 +354,49 @@ func (m *Manager) GetTaskOutput(ctx context.Context, taskID string, waitSeconds 
 		waitSeconds = 30
 	}
 	if waitSeconds > 0 {
-		timer := time.NewTimer(time.Duration(waitSeconds) * time.Second)
-		defer timer.Stop()
-		select {
-		case <-entry.doneCh:
-		case <-ctx.Done():
-		case <-timer.C:
-		}
+		waitWithProgress(ctx, entry, waitSeconds, false)
 	}
 	return entry.snapshot(), nil
+}
+
+func waitWithProgress(ctx context.Context, entry *taskEntry, waitSecs int, killOnCancel bool) {
+	total := float64(waitSecs)
+	waitTimer := time.NewTimer(time.Duration(waitSecs) * time.Second)
+	defer waitTimer.Stop()
+
+	progressTicker := time.NewTicker(2 * time.Second)
+	defer progressTicker.Stop()
+
+	elapsed := 0.0
+	for {
+		select {
+		case <-entry.doneCh:
+			mcp.ReportProgress(ctx, total, &total, fmt.Sprintf("任务 %s 已结束", entry.id))
+			return
+		case <-ctx.Done():
+			if killOnCancel {
+				entry.markStoppedAndKill()
+				<-entry.doneCh
+			}
+			return
+		case <-waitTimer.C:
+			mcp.ReportProgress(ctx, total, &total, fmt.Sprintf("任务 %s 已转入后台继续运行", entry.id))
+			return
+		case <-progressTicker.C:
+			elapsed += 2.0
+			if elapsed > total {
+				elapsed = total
+			}
+			_, outBytes, _, _ := entry.stdoutBuf.Snapshot()
+			_, errBytes, _, _ := entry.stderrBuf.Snapshot()
+			mcp.ReportProgress(
+				ctx,
+				elapsed,
+				&total,
+				fmt.Sprintf("任务 %s 运行中 (已等待 %.0f/%.0fs，已产生输出 %d 字节)", entry.id, elapsed, total, outBytes+errBytes),
+			)
+		}
+	}
 }
 
 // ListTasks 按启动时间倒序返回当前托管任务列表。
@@ -326,6 +420,7 @@ func (m *Manager) ListTasks() []TaskSummary {
 			ID:         t.id,
 			Command:    t.command,
 			WorkingDir: t.workingDir,
+			UsePTY:     t.usePTY,
 			Status:     t.status,
 			ExitCode:   codeCopy,
 			DurationMs: end.Sub(t.startedAt).Milliseconds(),
@@ -340,7 +435,7 @@ func (m *Manager) ListTasks() []TaskSummary {
 	return list
 }
 
-// SendInput 向运行中的任务写入标准输入，可选关闭 stdin（EOF）。
+// SendInput 向运行中的任务写入标准输入，可选发送 EOF。
 func (m *Manager) SendInput(taskID string, input string, closeStdin bool) error {
 	entry, err := m.getTask(taskID)
 	if err != nil {
@@ -360,7 +455,12 @@ func (m *Manager) SendInput(taskID string, input string, closeStdin bool) error 
 		}
 	}
 	if closeStdin {
-		_ = entry.stdinPipe.Close()
+		if entry.usePTY {
+			// PTY 模式下发送 Ctrl-D (EOT) 表示 EOF，不提前关闭主端以免截断剩余输出
+			_, _ = io.WriteString(entry.stdinPipe, "\x04")
+		} else {
+			_ = entry.stdinPipe.Close()
+		}
 	}
 	return nil
 }
@@ -559,6 +659,7 @@ func (t *taskEntry) snapshot() *TaskSnapshot {
 		ID:              t.id,
 		Command:         t.command,
 		WorkingDir:      t.workingDir,
+		UsePTY:          t.usePTY,
 		Status:          status,
 		ExitCode:        codeCopy,
 		StartedAt:       t.startedAt,

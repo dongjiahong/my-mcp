@@ -12,7 +12,7 @@ import (
 	"my-mcp/internal/security"
 )
 
-const ServerInstructions = "本服务专为 Gemini 提供 macOS 本地终端命令与后台任务托管能力。短命令直接调用 run_command 等待结果；编译、测试、本地开发服务器等长任务建议设置较短的 wait_seconds（如 10~15 秒），超时后会自动转入后台并返回 task_id，随后请使用只读工具 get_task_output 轮询进度、read_task_log 查阅超长日志、send_input 发送交互输入，或用 stop_task 终止进程。"
+const ServerInstructions = "本服务专为 Gemini 提供 macOS 本地终端命令与后台任务托管能力。短命令直接调用 run_command 等待结果；编译、测试、本地开发服务器等长任务建议设置较短的 wait_seconds（如 10~15 秒），超时后会自动转入后台并返回 task_id，随后请使用只读工具 get_task_output 轮询进度、read_task_log 查阅超长日志、send_input 发送交互输入，或用 stop_task 终止进程。若命令依赖交互式终端 (TTY)，可在 run_command 中开启 use_pty: true。若本机新装了工具或修改了 ~/.zshrc，可调用 reload_env 热重载环境变量。"
 
 type Registry struct {
 	manager *runner.Manager
@@ -35,7 +35,7 @@ func (r *Registry) ListTools() []mcp.ToolDefinition {
 	return []mcp.ToolDefinition{
 		{
 			Name:        "run_command",
-			Description: "在本地 macOS (/bin/zsh) 执行 Shell 命令。已自动加载完整登录 Shell 环境变量。若命令在 wait_seconds 内结束则直接返回完整输出；若仍在运行则自动转入后台并返回 task_id（不会杀掉进程），后续可通过 get_task_output 查看进度或 stop_task 终止。",
+			Description: "在本地 macOS (/bin/zsh) 执行 Shell 命令。已自动加载完整登录 Shell 环境变量。若命令在 wait_seconds 内结束则直接返回完整输出；若仍在运行则自动转入后台并返回 task_id（不会杀掉进程）。支持 use_pty: true 开启原生伪终端以兼容交互式 CLI。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -59,6 +59,11 @@ func (r *Registry) ListTools() []mcp.ToolDefinition {
 						"description": "可选。后台任务最大存活秒数（默认 1800 秒；设为 0 表示不限时，适合本地开发服务器等常驻进程）。",
 						"minimum":     0,
 						"default":     1800,
+					},
+					"use_pty": map[string]any{
+						"type":        "boolean",
+						"description": "可选。是否使用 macOS 原生 PTY 伪终端运行（默认 false）。仅在命令需要 TTY 或交互确认时开启。",
+						"default":     false,
 					},
 				},
 				"required": []string{"command"},
@@ -156,7 +161,7 @@ func (r *Registry) ListTools() []mcp.ToolDefinition {
 		},
 		{
 			Name:        "send_input",
-			Description: "向正在运行的后台任务标准输入 (stdin) 发送文本（例如确认提示 'y\\n' 或命令输入），可选随后关闭 stdin。",
+			Description: "向正在运行的后台任务标准输入 (stdin / PTY) 发送文本（例如确认提示 'y\\n' 或命令输入），可选发送 EOF。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -170,7 +175,7 @@ func (r *Registry) ListTools() []mcp.ToolDefinition {
 					},
 					"close_stdin": map[string]any{
 						"type":        "boolean",
-						"description": "可选。写入后是否关闭 stdin (发送 EOF)，默认 false",
+						"description": "可选。写入后是否关闭 stdin / 发送 EOF，默认 false",
 						"default":     false,
 					},
 				},
@@ -205,6 +210,21 @@ func (r *Registry) ListTools() []mcp.ToolDefinition {
 				OpenWorldHint:   false,
 			},
 		},
+		{
+			Name:        "reload_env",
+			Description: "只读热重载本机 macOS 登录 Shell 环境变量（~/.zprofile / ~/.zshrc）。当你在终端新装了 CLI 工具或修改了代理/环境变量后，无需重启 MCP 服务即可刷新。",
+			InputSchema: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+			Annotations: mcp.ToolAnnotations{
+				Title:           "热重载本机环境变量",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
 	}
 }
 
@@ -226,6 +246,8 @@ func (r *Registry) CallTool(ctx context.Context, name string, rawArgs json.RawMe
 		return r.handleSendInput(rawArgs)
 	case "stop_task":
 		return r.handleStopTask(rawArgs)
+	case "reload_env":
+		return r.handleReloadEnv()
 	default:
 		return mcp.ToolCallResult{}, &mcp.RPCError{
 			Code:    -32602,
@@ -240,6 +262,7 @@ func (r *Registry) handleRunCommand(ctx context.Context, rawArgs json.RawMessage
 		WorkingDirectory  string `json:"working_directory"`
 		WaitSeconds       *int   `json:"wait_seconds"`
 		MaxRuntimeSeconds *int   `json:"max_runtime_seconds"`
+		UsePTY            bool   `json:"use_pty"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return mcp.ToolCallResult{}, &mcp.RPCError{Code: -32602, Message: fmt.Sprintf("Invalid arguments: %v", err)}
@@ -288,6 +311,7 @@ func (r *Registry) handleRunCommand(ctx context.Context, rawArgs json.RawMessage
 		WorkingDir:        cwd,
 		WaitSeconds:       waitSecs,
 		MaxRuntimeSeconds: maxRuntime,
+		UsePTY:            args.UsePTY,
 	})
 	if err != nil {
 		r.audit.Log(security.AuditEvent{
@@ -343,12 +367,16 @@ func (r *Registry) handleListTasks() (mcp.ToolCallResult, *mcp.RPCError) {
 		if t.ExitCode != nil {
 			exitStr = fmt.Sprintf("%d", *t.ExitCode)
 		}
+		mode := "pipe"
+		if t.UsePTY {
+			mode = "pty"
+		}
 		cmdPreview := t.Command
 		if len(cmdPreview) > 80 {
 			cmdPreview = cmdPreview[:80] + "..."
 		}
-		fmt.Fprintf(&sb, "- %s | 状态: %s | 退出码: %s | 耗时: %d ms | 目录: %s | 命令: %s\n",
-			t.ID, t.Status, exitStr, t.DurationMs, t.WorkingDir, cmdPreview)
+		fmt.Fprintf(&sb, "- %s [%s] | 状态: %s | 退出码: %s | 耗时: %d ms | 目录: %s | 命令: %s\n",
+			t.ID, mode, t.Status, exitStr, t.DurationMs, t.WorkingDir, cmdPreview)
 	}
 	return mcp.TextResult(strings.TrimRight(sb.String(), "\n"), false), nil
 }
@@ -414,10 +442,21 @@ func (r *Registry) handleStopTask(rawArgs json.RawMessage) (mcp.ToolCallResult, 
 	return formatSnapshot(snap), nil
 }
 
+func (r *Registry) handleReloadEnv() (mcp.ToolCallResult, *mcp.RPCError) {
+	count, pathVal, err := env.Reload()
+	if err != nil {
+		return mcp.TextResult(fmt.Sprintf("环境变量已刷新（登录 Shell 探测失败，已回退兜底路径: %v）。\n变量总数: %d\nPATH: %s", err, count, pathVal), false), nil
+	}
+	return mcp.TextResult(fmt.Sprintf("环境变量已热重载。\n变量总数: %d\nPATH: %s", count, pathVal), false), nil
+}
+
 func formatSnapshot(snap *runner.TaskSnapshot) mcp.ToolCallResult {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "task_id: %s\n", snap.ID)
 	fmt.Fprintf(&sb, "状态: %s", snap.Status)
+	if snap.UsePTY {
+		sb.WriteString(" | 模式: pty")
+	}
 	if snap.ExitCode != nil {
 		fmt.Fprintf(&sb, " | 退出码: %d", *snap.ExitCode)
 	}
