@@ -2,7 +2,6 @@ package security
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -34,36 +33,34 @@ var rawPatterns = []rawRule{
 		re:     regexp.MustCompile(`(?i)\bfind\s+(/\s+|~\s+|\$HOME\b)[^\n;|]*\s-(delete|exec\s+rm)\b`),
 		reason: "禁止从根目录或主目录执行批量删除",
 	},
+	{
+		re:     regexp.MustCompile(`>{1,2}\s*(?:~|\$HOME|\$\{HOME\}|/Users/[^/\s]+)/(?:\.zshrc|\.zprofile|\.zshenv|\.bashrc|\.bash_profile|\.profile|\.ssh/authorized_keys|\.ssh/config)\b`),
+		reason: "禁止直接通过重定向覆写敏感 Shell 或 SSH 配置文件",
+	},
+	{
+		re:     regexp.MustCompile(`>{1,2}\s*/etc/`),
+		reason: "禁止直接通过重定向写入 /etc 系统配置目录",
+	},
 }
 
-// ValidateWorkingDir 校验工作目录是否在 MY_MCP_ALLOWED_DIRS 白名单内（若未配置则放行）。
+// ValidateWorkingDir 使用默认策略引擎校验工作目录。
 func ValidateWorkingDir(absDir string) error {
-	rawAllowed := strings.TrimSpace(os.Getenv("MY_MCP_ALLOWED_DIRS"))
-	if rawAllowed == "" {
+	return NewEngineFromEnv().ValidateWorkingDir(absDir)
+}
+
+// ValidateWorkingDir 校验工作目录是否在白名单范围内（未配置白名单时放行）。
+func (e *Engine) ValidateWorkingDir(absDir string) error {
+	if e == nil || len(e.allowedDirs) == 0 {
 		return nil
 	}
 
 	resolvedDir := resolvePathBestEffort(absDir)
-	for _, item := range strings.Split(rawAllowed, ":") {
-		item = strings.TrimSpace(item)
-		if item == "" {
-			continue
-		}
-		if strings.HasPrefix(item, "~/") {
-			if home, err := os.UserHomeDir(); err == nil {
-				item = filepath.Join(home, item[2:])
-			}
-		}
-		allowedAbs, err := filepath.Abs(item)
-		if err != nil {
-			continue
-		}
-		allowedResolved := resolvePathBestEffort(allowedAbs)
+	for _, allowedResolved := range e.allowedDirs {
 		if resolvedDir == allowedResolved || strings.HasPrefix(resolvedDir, allowedResolved+string(filepath.Separator)) {
 			return nil
 		}
 	}
-	return fmt.Errorf("工作目录 %s 不在 MY_MCP_ALLOWED_DIRS 允许的白名单范围内", absDir)
+	return fmt.Errorf("工作目录 %s 不在允许的白名单范围内", absDir)
 }
 
 func resolvePathBestEffort(p string) string {
@@ -71,15 +68,34 @@ func resolvePathBestEffort(p string) string {
 	if evaluated, err := filepath.EvalSymlinks(cleaned); err == nil {
 		return filepath.Clean(evaluated)
 	}
-	return cleaned
+	// 若目标尚不存在，向上寻找最近存在的祖先目录解析软链接（解决 macOS /var -> /private/var）
+	cur := cleaned
+	var suffix []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cleaned
+		}
+		suffix = append([]string{filepath.Base(cur)}, suffix...)
+		cur = parent
+		if evaluated, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{filepath.Clean(evaluated)}, suffix...)
+			return filepath.Join(parts...)
+		}
+	}
 }
 
-// ValidateCommand 检查高危破坏性命令。
+// ValidateCommand 使用内置规则检查高危破坏性命令。
 func ValidateCommand(command string) error {
-	return validateCommandDepth(command, 0)
+	return (&Engine{}).ValidateCommand(command)
 }
 
-func validateCommandDepth(command string, depth int) error {
+// ValidateCommand 使用内置规则与自定义策略检查高危命令。
+func (e *Engine) ValidateCommand(command string) error {
+	return e.validateCommandDepth(command, 0)
+}
+
+func (e *Engine) validateCommandDepth(command string, depth int) error {
 	if depth > 5 {
 		return fmt.Errorf("命令嵌套层级过深，已拒绝执行")
 	}
@@ -93,9 +109,16 @@ func validateCommandDepth(command string, depth int) error {
 			return fmt.Errorf("%s", rule.reason)
 		}
 	}
+	if e != nil {
+		for _, rule := range e.extraBlockedPatterns {
+			if rule.re.MatchString(trimmed) {
+				return fmt.Errorf("%s", rule.reason)
+			}
+		}
+	}
 
 	for _, seg := range splitShellSegments(trimmed) {
-		if err := checkSegment(seg, depth); err != nil {
+		if err := e.checkSegment(seg, depth); err != nil {
 			return err
 		}
 	}
@@ -262,7 +285,7 @@ func tokenize(segment string) []string {
 	return tokens
 }
 
-func checkSegment(segment string, depth int) error {
+func (e *Engine) checkSegment(segment string, depth int) error {
 	tokens := tokenize(segment)
 	if len(tokens) == 0 {
 		return nil
@@ -292,6 +315,10 @@ func checkSegment(segment string, depth int) error {
 
 	cmd := baseName(tokens[idx])
 	args := tokens[idx+1:]
+
+	if e != nil && e.extraBlockedCommands[strings.ToLower(cmd)] {
+		return fmt.Errorf("自定义安全策略禁止执行命令: %s", cmd)
+	}
 
 	switch cmd {
 	case "sudo", "su", "doas", "pkexec", "visudo":
@@ -327,7 +354,7 @@ func checkSegment(segment string, depth int) error {
 	}
 
 	if cmd == "eval" && len(args) > 0 {
-		return validateCommandDepth(strings.Join(args, " "), depth+1)
+		return e.validateCommandDepth(strings.Join(args, " "), depth+1)
 	}
 
 	switch cmd {
@@ -335,7 +362,7 @@ func checkSegment(segment string, depth int) error {
 		for i, a := range args {
 			if (a == "-c" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.HasSuffix(a, "c"))) &&
 				i+1 < len(args) {
-				if err := validateCommandDepth(args[i+1], depth+1); err != nil {
+				if err := e.validateCommandDepth(args[i+1], depth+1); err != nil {
 					return err
 				}
 			}

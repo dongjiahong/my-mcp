@@ -10,10 +10,11 @@ import (
 	"my-mcp/internal/env"
 	"my-mcp/internal/mcp"
 	"my-mcp/internal/runner"
+	"my-mcp/internal/security"
 	"my-mcp/internal/tools"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
 	for _, arg := range os.Args[1:] {
@@ -26,6 +27,8 @@ func main() {
 			fmt.Println("用法: 将编译后的二进制绝对路径填入 Gemini 客户端的本地 MCP 启动命令中。")
 			fmt.Println("可选环境变量:")
 			fmt.Println("  MY_MCP_ALLOWED_DIRS  冒号分隔的允许工作目录白名单，例如 ~/develop:/tmp")
+			fmt.Println("  MY_MCP_POLICY_FILE   自定义安全策略 JSON 文件路径（默认 ~/.config/my-mcp/policy.json）")
+			fmt.Println("  MY_MCP_AUDIT_LOG     滚动审计日志路径（默认 ~/.local/state/my-mcp/audit.jsonl，设为 off 关闭）")
 			return
 		}
 	}
@@ -36,10 +39,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	policyEngine := security.NewEngineFromEnv()
+	auditLogger := security.NewAuditLoggerFromEnv()
+
 	manager := runner.NewManager()
 	defer manager.ShutdownAll()
 
-	registry := tools.NewRegistry(manager)
+	registry := tools.NewRegistry(manager, policyEngine, auditLogger)
 	server := mcp.NewServer("my-mcp", version, tools.ServerInstructions, registry)
 
 	if err := server.ServeStdio(ctx); err != nil {

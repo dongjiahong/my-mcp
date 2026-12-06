@@ -16,10 +16,19 @@ const ServerInstructions = "本服务专为 Gemini 提供 macOS 本地终端命�
 
 type Registry struct {
 	manager *runner.Manager
+	policy  *security.Engine
+	audit   *security.AuditLogger
 }
 
-func NewRegistry(manager *runner.Manager) *Registry {
-	return &Registry{manager: manager}
+func NewRegistry(manager *runner.Manager, policy *security.Engine, audit *security.AuditLogger) *Registry {
+	if policy == nil {
+		policy = security.NewEngineFromEnv()
+	}
+	return &Registry{
+		manager: manager,
+		policy:  policy,
+		audit:   audit,
+	}
 }
 
 func (r *Registry) ListTools() []mcp.ToolDefinition {
@@ -239,7 +248,14 @@ func (r *Registry) handleRunCommand(ctx context.Context, rawArgs json.RawMessage
 		return mcp.TextResult("参数错误: command 不能为空", true), nil
 	}
 
-	if err := security.ValidateCommand(args.Command); err != nil {
+	if err := r.policy.ValidateCommand(args.Command); err != nil {
+		r.audit.Log(security.AuditEvent{
+			Tool:       "run_command",
+			Decision:   "blocked",
+			Reason:     err.Error(),
+			WorkingDir: args.WorkingDirectory,
+			Command:    args.Command,
+		})
 		return mcp.TextResult(fmt.Sprintf("安全策略已拦截该命令。\n原因: %v\n被拒命令: %s", err, args.Command), true), nil
 	}
 
@@ -247,7 +263,14 @@ func (r *Registry) handleRunCommand(ctx context.Context, rawArgs json.RawMessage
 	if err != nil {
 		return mcp.TextResult(fmt.Sprintf("工作目录无效: %v", err), true), nil
 	}
-	if err := security.ValidateWorkingDir(cwd); err != nil {
+	if err := r.policy.ValidateWorkingDir(cwd); err != nil {
+		r.audit.Log(security.AuditEvent{
+			Tool:       "run_command",
+			Decision:   "blocked",
+			Reason:     err.Error(),
+			WorkingDir: cwd,
+			Command:    args.Command,
+		})
 		return mcp.TextResult(fmt.Sprintf("安全策略已拦截: %v", err), true), nil
 	}
 
@@ -267,8 +290,27 @@ func (r *Registry) handleRunCommand(ctx context.Context, rawArgs json.RawMessage
 		MaxRuntimeSeconds: maxRuntime,
 	})
 	if err != nil {
+		r.audit.Log(security.AuditEvent{
+			Tool:       "run_command",
+			Decision:   "allowed",
+			WorkingDir: cwd,
+			Command:    args.Command,
+			Status:     "start_error",
+			Reason:     err.Error(),
+		})
 		return mcp.TextResult(fmt.Sprintf("启动命令失败: %v", err), true), nil
 	}
+
+	r.audit.Log(security.AuditEvent{
+		Tool:       "run_command",
+		Decision:   "allowed",
+		TaskID:     snap.ID,
+		WorkingDir: snap.WorkingDir,
+		Command:    args.Command,
+		Status:     string(snap.Status),
+		ExitCode:   snap.ExitCode,
+		DurationMs: snap.DurationMs,
+	})
 	return formatSnapshot(snap), nil
 }
 
@@ -342,6 +384,11 @@ func (r *Registry) handleSendInput(rawArgs json.RawMessage) (mcp.ToolCallResult,
 	if err := r.manager.SendInput(args.TaskID, args.Input, args.CloseStdin); err != nil {
 		return mcp.TextResult(err.Error(), true), nil
 	}
+	r.audit.Log(security.AuditEvent{
+		Tool:     "send_input",
+		Decision: "allowed",
+		TaskID:   args.TaskID,
+	})
 	return mcp.TextResult(fmt.Sprintf("已向任务 %s 发送输入 (字节数: %d, close_stdin: %v)。可使用 get_task_output 查看后续输出。", args.TaskID, len(args.Input), args.CloseStdin), false), nil
 }
 
@@ -357,6 +404,13 @@ func (r *Registry) handleStopTask(rawArgs json.RawMessage) (mcp.ToolCallResult, 
 	if err != nil {
 		return mcp.TextResult(err.Error(), true), nil
 	}
+	r.audit.Log(security.AuditEvent{
+		Tool:       "stop_task",
+		Decision:   "allowed",
+		TaskID:     snap.ID,
+		Status:     string(snap.Status),
+		DurationMs: snap.DurationMs,
+	})
 	return formatSnapshot(snap), nil
 }
 

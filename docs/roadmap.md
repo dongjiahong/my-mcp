@@ -9,12 +9,12 @@
 - [x] 面向 Gemini 的 6 个工具注册与只读/写入权限标注
 - [x] 基础高危命令拦截、路径规范化与单元测试
 
-## Phase 2：安全加固、审计与工程化（进行中）
+## Phase 2：安全加固、审计与工程化（已完成）
 - [x] 项目整理：`docs/` 设计文档与 `Makefile`
 - [x] Git 仓库初始化与基线保护提交
-- [ ] 轻量滚动审计日志（`internal/security/audit.go`，JSONL 格式、2 MB 轮转）
-- [ ] 自定义安全策略文件支持（`internal/security/config.go`）与敏感 dotfile 重定向覆写拦截
-- [ ] 将审计与自定义策略接入工具调用链路并补充单元测试
+- [x] 轻量滚动审计日志（`internal/security/audit.go`，JSONL 格式、2 MB 轮转）
+- [x] 自定义安全策略文件支持（`internal/security/config.go`）与敏感 dotfile 重定向覆写拦截
+- [x] 将审计与自定义策略接入工具调用链路并补充单元测试
 
 ## Phase 3：交互式增强（按需迭代）
 - [ ] 可选接入 `github.com/creack/pty`，为 `run_command` 增加 `use_pty: true` 开关以支持强依赖 TTY 的交互式 CLI
