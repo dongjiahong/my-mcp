@@ -14,7 +14,7 @@
 - **原生 macOS PTY 交互支持**：纯标准库调用 `/dev/ptmx`，在 `run_command` 中开启 `use_pty: true` 即可运行依赖 TTY 的交互式 CLI，配合 `send_input` 喂入确认或指令。
 - **头尾双缓冲 + 延迟溢盘日志**：每个流在内存中保留 **前 16 KB + 末尾 64 KB**（确保编译/测试末尾报错堆栈不丢失，UTF-8 安全截断）；仅当超长时延迟写入 `/tmp/my-mcp-logs/`（单流上限 8 MB，自动清理 24 小时前旧日志），短命令零磁盘写入。
 - **完整登录 Shell 环境 + 热重载**：启动时后台通过 `/bin/zsh -lic 'env -0'` 加载完整环境变量（`PATH`、代理、`GOPATH`、`JAVA_HOME`、`SSH_AUTH_SOCK` 等），新装工具或改了 `~/.zshrc` 后可直接调用 `reload_env` 热刷新。
-- **权限按只读/写入拆分**：轮询状态、查任务、翻日志、重载环境均标为 `readOnlyHint: true, destructiveHint: false`，减少重复授权弹窗；高危命令拦截、敏感配置文件写保护、目录白名单与滚动审计日志共同兜底。
+- **权限按只读/写入拆分**：内置只读白名单命令工具 `run_readonly_command`，与轮询状态、查任务、翻日志、重载环境一并标为 `readOnlyHint: true, destructiveHint: false`，大幅减少日常排查时的授权弹窗；高危命令拦截、敏感配置文件写保护、目录白名单与滚动审计日志共同兜底。
 
 ## 快速开始
 
@@ -75,9 +75,32 @@ make clean
 | `max_runtime_seconds` | `integer` | 否 | `1800` | 任务最大存活秒数；设为 `0` 表示不限时（适合 `npm run dev` 等常驻服务） |
 | `use_pty` | `boolean` | 否 | `false` | 是否开启 macOS 原生 PTY 伪终端（交互式 CLI 按需开启） |
 
+### `run_readonly_command` 参数与只读白名单说明
+
+| 参数 | 类型 | 必填 | 默认值 | 说明 |
+| :--- | :--- | :---: | :---: | :--- |
+| `command` | `string` | 是 | - | 要执行的只读 zsh 命令（支持管道、逻辑连接符与临时变量） |
+| `working_directory` | `string` | 否 | `$HOME` | 工作目录（支持 `~/`，自动修正 GUI 默认 `/`） |
+| `wait_seconds` | `integer` | 否 | `15` | 同步等待上限（`0~60` 秒），单次任务最大存活 `120` 秒 |
+
+**内置只读白名单覆盖范围：**
+- **文件与文本检索**：`ls`、`pwd`、`tree`、`stat`、`file`、`du`、`df`、`cat`、`head`、`tail`、`wc`、`rg`、`grep`、`diff`、`jq`、`shasum`、`md5` 等。
+- **系统与进程查询**：`ps`、`pgrep`、`lsof`、`which`、`uname`、`sw_vers`、`whoami`、`uptime`、`printenv`、`mdfind`、`otool`、`nm` 等。
+- **带子命令/参数护栏的开发工具**：
+  - `git`：仅放行 `status`、`log`、`diff`、`show`、`branch`（禁增删改）、`tag`（仅列表/校验）、`remote -v/show`、`stash list/show`、`config --list/--get`、`blame`、`grep`、`rev-parse` 等（禁止 `git -c`）。
+  - `find` / `fd`：禁止 `-delete`、`-exec`、`-x`/`-X` 等执行或删除参数。
+  - `go` / `cargo` / `npm` / `pnpm` / `yarn` / `brew` / `docker` / `gh`：仅放行查询类子命令（如 `go version/env/list/doc/vet/mod why`、`brew list/info/search`、`docker ps/images/logs`、`gh pr/issue/release list/view`）。
+  - macOS 工具：`diskutil list/info`、`plutil -p/-lint`、`defaults read`、`codesign -dv`、`lipo -info`、`xcode-select -p`。
+  - 常见运行时（`node`、`python3`、`rustc`、`swift`、`java`、`make` 等）：仅放行查版本号（如 `--version`）。
+
+**语法护栏：**
+- 允许管道 `|`、`&&`、`||`、`;`、`2>&1`、`2>/dev/null`，以及无害的临时变量赋值（例如先定义 `DIR=/path/to/pkg` 再执行 `grep ... "$DIR" 2>/dev/null | head -n 20`）。
+- 禁止输出重定向写文件（`>`、`>>`）、命令替换（`$(...)`、反引号）、进程替换（`<(...)`）、子 Shell、`sort -o`、`yq -i`、`awk`/`sed`，以及覆写 `PATH`/`DYLD_*`/`LD_*`/`GIT_*` 等敏感环境变量。
+
 ### 常见使用场景
 
-- **普通短命令**（如 `git status`、`go test ./...`）：直接让 Gemini 执行，15 秒内结束会一次性拿到完整输出。
+- **高频只读排查（免确认）**（如 `git status`、`git diff`、`rg` 搜代码、`lsof` 查端口）：Gemini 会优先调用 `run_readonly_command`，无需反复点确认弹窗。
+- **构建、测试与修改类命令**（如 `go test ./...`、`make install`、`git commit`）：默认走 `run_command` 弹确认框；如果希望把 `go test` 等高频命令也设为免确认，可加入下方的 `extra_readonly_commands`。
 - **耗时构建 / 本地开发服务**（如 `npm run dev`、大项目编译）：超时后自动转入后台并返回 `task_id`，Gemini 可静默调用 `get_task_output` 跟踪进度，完成后用 `stop_task` 关掉服务。
 - **超长日志定位**：输出超过 80 KB 时，结果会保留前 16 KB + 末尾 64 KB 并给出 `/tmp/my-mcp-logs/...` 路径，Gemini 可用 `read_task_log(task_id, start_line, max_lines)` 精确翻查中间日志。
 - **交互式确认**：需要输入 `[y/N]` 或命令行交互时，开启 `use_pty: true` 并配合 `send_input` 发送输入。
@@ -116,8 +139,13 @@ make clean
 }
 ```
 
+**`extra_readonly_commands` 自定义白名单写法：**
+- **单命令**（如 `"tokei"`、`"btop"`）：放行该命令的任意参数。
+- **二级/多级子命令前缀**（如 `"go test"`、`"npm run lint"`）：按空格逐词前缀匹配——配置 `"go test"` 后，`go test -v ./...` 会自动放行，而 `go run ...` 仍会被拦截。
+- **优先级与生效方式**：`extra_blocked_commands` 黑名单优先级始终高于白名单，且只读语法护栏（禁 `>` 写文件、禁 `$(...)` 等）依然生效。修改 `policy.json` 后，在 Gemini 客户端重连一次 MCP 即可生效。
+
 ### 3. 滚动审计日志
-每次 `run_command`、`send_input`、`stop_task` 的放行与拦截都会以 JSONL 格式记录到 `~/.local/state/my-mcp/audit.jsonl`。单文件达到 **2 MB** 自动轮转为 `audit.jsonl.1`（总磁盘占用上限 4 MB），排查最近执行记录可直接运行：
+每次 `run_command`、`run_readonly_command`、`send_input`、`stop_task` 的放行与拦截都会以 JSONL 格式记录到 `~/.local/state/my-mcp/audit.jsonl`。单文件达到 **2 MB** 自动轮转为 `audit.jsonl.1`（总磁盘占用上限 4 MB），排查最近执行记录可直接运行：
 
 ```bash
 tail -n 20 ~/.local/state/my-mcp/audit.jsonl
@@ -136,8 +164,8 @@ MyMcp/
 │   ├── env/macos.go              # macOS 完整登录环境同步与热重载
 │   ├── mcp/                      # 并发 stdio JSON-RPC 2.0 服务端与进度通知
 │   ├── runner/                   # 后台任务托管、原生 PTY、头尾双缓冲与溢盘日志
-│   ├── security/                 # 高危命令拦截、自定义策略引擎与滚动审计日志
-│   └── tools/registry.go         # 面向 Gemini 的 7 个工具注册与格式化
+│   ├── security/                 # 高危命令拦截、只读白名单校验、自定义策略与滚动审计日志
+│   └── tools/registry.go         # 面向 Gemini 的 8 个工具注册与格式化
 ├── Makefile
 └── go.mod
 ```
