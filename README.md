@@ -52,11 +52,12 @@ make clean
 
 ## 工具清单与使用方式
 
-服务端共暴露 **7 个工具**，并已在 MCP `initialize.instructions` 中内置工作流指引，Gemini 会自动按场景选用：
+服务端共暴露 **8 个工具**，并已在 MCP `initialize.instructions` 中内置工作流指引，Gemini 会自动按场景选用：
 
 | 工具名 | 只读 | 典型用途 |
 | :--- | :---: | :--- |
-| `run_command` | 否 | 执行命令，支持 `wait_seconds` 自动转后台、`max_runtime_seconds` 与 `use_pty` |
+| `run_command` | 否 | 执行任意命令，支持 `wait_seconds` 自动转后台、`max_runtime_seconds` 与 `use_pty` |
+| `run_readonly_command` | 是 | 免确认执行只读白名单命令（`git status/diff/log`、`ls`、`rg`、`grep`、`cat`、`find`、`lsof`、`ps`、`go list/env` 等），禁止重定向写文件与命令替换 |
 | `get_task_output` | 是 | 查询后台任务状态、退出码与头尾输出快照（可设 `wait_seconds` 短等） |
 | `list_tasks` | 是 | 列出当前托管的所有运行中与近期已结束任务 |
 | `read_task_log` | 是 | 按行号分页查阅超长输出日志（支持 `stdout` / `stderr`） |
@@ -105,6 +106,7 @@ make clean
 {
   "allowed_dirs": ["~/develop", "/tmp"],
   "extra_blocked_commands": ["kubectl", "terraform"],
+  "extra_readonly_commands": ["tokei", "go test", "npm run lint"],
   "extra_blocked_patterns": [
     {
       "pattern": "(?i)git\\s+push\\s+.*--force",

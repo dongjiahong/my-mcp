@@ -15,16 +15,19 @@ type CustomPatternConfig struct {
 }
 
 type PolicyConfig struct {
-	AllowedDirs          []string              `json:"allowed_dirs"`
-	ExtraBlockedCommands []string              `json:"extra_blocked_commands"`
-	ExtraBlockedPatterns []CustomPatternConfig `json:"extra_blocked_patterns"`
+	AllowedDirs           []string              `json:"allowed_dirs"`
+	ExtraBlockedCommands  []string              `json:"extra_blocked_commands"`
+	ExtraBlockedPatterns  []CustomPatternConfig `json:"extra_blocked_patterns"`
+	ExtraReadOnlyCommands []string              `json:"extra_readonly_commands"`
 }
 
 // Engine 封装内置安全规则与可选的自定义策略配置。
 type Engine struct {
-	allowedDirs          []string
-	extraBlockedCommands map[string]bool
-	extraBlockedPatterns []rawRule
+	allowedDirs           []string
+	extraBlockedCommands  map[string]bool
+	extraBlockedPatterns  []rawRule
+	extraReadOnlyCommands map[string]bool
+	extraReadOnlyPrefixes [][]string
 }
 
 // NewEngineFromEnv 读取 MY_MCP_ALLOWED_DIRS 与可选策略文件（MY_MCP_POLICY_FILE 或 ~/.config/my-mcp/policy.json）。
@@ -68,7 +71,8 @@ func NewEngineFromEnv() *Engine {
 
 func NewEngine(cfg PolicyConfig) *Engine {
 	eng := &Engine{
-		extraBlockedCommands: make(map[string]bool),
+		extraBlockedCommands:  make(map[string]bool),
+		extraReadOnlyCommands: make(map[string]bool),
 	}
 
 	for _, dir := range cfg.AllowedDirs {
@@ -93,6 +97,21 @@ func NewEngine(cfg PolicyConfig) *Engine {
 	for _, cmd := range cfg.ExtraBlockedCommands {
 		if c := strings.ToLower(strings.TrimSpace(cmd)); c != "" {
 			eng.extraBlockedCommands[c] = true
+		}
+	}
+
+	for _, cmd := range cfg.ExtraReadOnlyCommands {
+		parts := strings.Fields(strings.TrimSpace(cmd))
+		if len(parts) == 0 {
+			continue
+		}
+		for i := range parts {
+			parts[i] = strings.ToLower(parts[i])
+		}
+		if len(parts) == 1 {
+			eng.extraReadOnlyCommands[parts[0]] = true
+		} else {
+			eng.extraReadOnlyPrefixes = append(eng.extraReadOnlyPrefixes, parts)
 		}
 	}
 

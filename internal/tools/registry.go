@@ -12,7 +12,7 @@ import (
 	"my-mcp/internal/security"
 )
 
-const ServerInstructions = "本服务专为 Gemini 提供 macOS 本地终端命令与后台任务托管能力。短命令直接调用 run_command 等待结果；编译、测试、本地开发服务器等长任务建议设置较短的 wait_seconds（如 10~15 秒），超时后会自动转入后台并返回 task_id，随后请使用只读工具 get_task_output 轮询进度、read_task_log 查阅超长日志、send_input 发送交互输入，或用 stop_task 终止进程。若命令依赖交互式终端 (TTY)，可在 run_command 中开启 use_pty: true。若本机新装了工具或修改了 ~/.zshrc，可调用 reload_env 热重载环境变量。重要约定：执行构建、测试、发版、部署等工程操作前，必须先检查目标目录是否存在 Makefile、scripts/、package.json、justfile、Taskfile.yml 或 AGENTS.md 中的现成脚本，优先调用项目既有脚本，禁止绕过项目脚本直接手敲 gh release 等通用命令。"
+const ServerInstructions = "本服务专为 Gemini 提供 macOS 本地终端命令与后台任务托管能力。日常信息查询、代码检索、Git 状态/日志/差异、目录浏览、进程/端口排查等只读操作，请优先调用免确认的 run_readonly_command（内置严格只读白名单）；需要写文件、编译、测试、发版或运行非白名单命令时，再调用 run_command。长任务建议设置较短的 wait_seconds（如 10~15 秒），超时后会自动转入后台并返回 task_id，随后请使用只读工具 get_task_output 轮询进度、read_task_log 查阅超长日志、send_input 发送交互输入，或用 stop_task 终止进程。若命令依赖交互式终端 (TTY)，可在 run_command 中开启 use_pty: true。若本机新装了工具或修改了 ~/.zshrc，可调用 reload_env 热重载环境变量。重要约定：执行构建、测试、发版、部署等工程操作前，必须先检查目标目录是否存在 Makefile、scripts/、package.json、justfile、Taskfile.yml 或 AGENTS.md 中的现成脚本，优先调用项目既有脚本，禁止绕过项目脚本直接手敲 gh release 等通用命令。"
 
 type Registry struct {
 	manager *runner.Manager
@@ -74,6 +74,38 @@ func (r *Registry) ListTools() []mcp.ToolDefinition {
 				DestructiveHint: true,
 				IdempotentHint:  false,
 				OpenWorldHint:   true,
+			},
+		},
+		{
+			Name:        "run_readonly_command",
+			Description: "免确认执行本地 macOS 只读白名单 Shell 命令（支持 git status/log/diff/show/branch、ls、pwd、cat、head、tail、rg、grep、find、fd、wc、jq、ps、lsof、go version/env/list、brew list/info、docker ps/logs、gh pr/issue/release list 等安全只读命令及管道组合；禁止重定向写文件、命令替换与任何修改操作）。日常只读排查请优先使用本工具。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"command": map[string]any{
+						"type":        "string",
+						"description": "要执行的只读 zsh 命令，例如 'git status -sb' 或 'rg -n foo ./internal | head -n 30'",
+					},
+					"working_directory": map[string]any{
+						"type":        "string",
+						"description": "可选。命令执行的工作目录路径（支持 ~/ 开头），默认使用用户主目录",
+					},
+					"wait_seconds": map[string]any{
+						"type":        "integer",
+						"description": "可选。本次最多同步等待的秒数（默认 15，范围 0~60）。",
+						"minimum":     0,
+						"maximum":     60,
+						"default":     15,
+					},
+				},
+				"required": []string{"command"},
+			},
+			Annotations: mcp.ToolAnnotations{
+				Title:           "执行只读白名单命令",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
 			},
 		},
 		{
@@ -236,6 +268,8 @@ func (r *Registry) CallTool(ctx context.Context, name string, rawArgs json.RawMe
 	switch name {
 	case "run_command":
 		return r.handleRunCommand(ctx, rawArgs)
+	case "run_readonly_command":
+		return r.handleRunReadOnlyCommand(ctx, rawArgs)
 	case "get_task_output":
 		return r.handleGetTaskOutput(ctx, rawArgs)
 	case "list_tasks":
@@ -327,6 +361,85 @@ func (r *Registry) handleRunCommand(ctx context.Context, rawArgs json.RawMessage
 
 	r.audit.Log(security.AuditEvent{
 		Tool:       "run_command",
+		Decision:   "allowed",
+		TaskID:     snap.ID,
+		WorkingDir: snap.WorkingDir,
+		Command:    args.Command,
+		Status:     string(snap.Status),
+		ExitCode:   snap.ExitCode,
+		DurationMs: snap.DurationMs,
+	})
+	return formatSnapshot(snap), nil
+}
+
+func (r *Registry) handleRunReadOnlyCommand(ctx context.Context, rawArgs json.RawMessage) (mcp.ToolCallResult, *mcp.RPCError) {
+	var args struct {
+		Command          string `json:"command"`
+		WorkingDirectory string `json:"working_directory"`
+		WaitSeconds      *int   `json:"wait_seconds"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return mcp.ToolCallResult{}, &mcp.RPCError{Code: -32602, Message: fmt.Sprintf("Invalid arguments: %v", err)}
+	}
+	if strings.TrimSpace(args.Command) == "" {
+		return mcp.TextResult("参数错误: command 不能为空", true), nil
+	}
+
+	if err := r.policy.ValidateReadOnlyCommand(args.Command); err != nil {
+		r.audit.Log(security.AuditEvent{
+			Tool:       "run_readonly_command",
+			Decision:   "blocked",
+			Reason:     err.Error(),
+			WorkingDir: args.WorkingDirectory,
+			Command:    args.Command,
+		})
+		return mcp.TextResult(fmt.Sprintf("只读白名单策略已拦截该命令。\n原因: %v\n被拒命令: %s\n提示: 如确需执行修改类或非白名单命令，请改用 run_command。", err, args.Command), true), nil
+	}
+
+	cwd, err := env.ExpandWorkingDir(args.WorkingDirectory)
+	if err != nil {
+		return mcp.TextResult(fmt.Sprintf("工作目录无效: %v", err), true), nil
+	}
+	if err := r.policy.ValidateWorkingDir(cwd); err != nil {
+		r.audit.Log(security.AuditEvent{
+			Tool:       "run_readonly_command",
+			Decision:   "blocked",
+			Reason:     err.Error(),
+			WorkingDir: cwd,
+			Command:    args.Command,
+		})
+		return mcp.TextResult(fmt.Sprintf("安全策略已拦截: %v", err), true), nil
+	}
+
+	waitSecs := runner.DefaultWaitSeconds
+	if args.WaitSeconds != nil {
+		waitSecs = *args.WaitSeconds
+	}
+	if waitSecs > 60 {
+		waitSecs = 60
+	}
+
+	snap, err := r.manager.StartTask(ctx, runner.StartOptions{
+		Command:           args.Command,
+		WorkingDir:        cwd,
+		WaitSeconds:       waitSecs,
+		MaxRuntimeSeconds: 120,
+		UsePTY:            false,
+	})
+	if err != nil {
+		r.audit.Log(security.AuditEvent{
+			Tool:       "run_readonly_command",
+			Decision:   "allowed",
+			WorkingDir: cwd,
+			Command:    args.Command,
+			Status:     "start_error",
+			Reason:     err.Error(),
+		})
+		return mcp.TextResult(fmt.Sprintf("启动只读命令失败: %v", err), true), nil
+	}
+
+	r.audit.Log(security.AuditEvent{
+		Tool:       "run_readonly_command",
 		Decision:   "allowed",
 		TaskID:     snap.ID,
 		WorkingDir: snap.WorkingDir,
